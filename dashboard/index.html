@@ -17,7 +17,9 @@
         <p class="standfirst">Every protocol below records no token yet. Each is ranked by an implied value
         fitted from the market itself — the 128 protocols that already trade teach the model what a
         token is worth against a TVL, by category, chain count and age — and then a capped momentum
-        term for seven-day growth. Nothing here predicts whether or when a token is issued.</p>
+        term for seven-day growth. A launch-odds model reads the same record for the chance each
+        one launches at all, and the odds fall the longer a protocol goes with no token. Nothing
+        here predicts whether or when a token is issued.</p>
       </div>
       <dl class="masthead-stats" id="masthead-stats"></dl>
     </div>
@@ -28,6 +30,8 @@
 
   <nav class="tabs" id="tabs" aria-label="Views">
     <button type="button" data-tab="board" aria-pressed="true">Pre-token board</button>
+    <button type="button" data-tab="new" aria-pressed="false">New arrivals</button>
+    <button type="button" data-tab="compare" aria-pressed="false">Compare</button>
     <button type="button" data-tab="live" aria-pressed="false">Already trading</button>
     <button type="button" data-tab="coverage" aria-pressed="false">All 758 protocols</button>
     <button type="button" data-tab="model" aria-pressed="false">How the model works</button>
@@ -47,6 +51,8 @@
       <label class="field">Sort by
         <select id="sort">
           <option value="rank">Rank (implied value)</option>
+          <option value="odds">Launch odds, highest first</option>
+          <option value="expected">Expected value, highest first</option>
           <option value="tvl">TVL, largest first</option>
           <option value="growth">7-day growth, fastest first</option>
           <option value="age">Longest with no token</option>
@@ -69,6 +75,8 @@
               <th scope="col" class="num">TVL</th>
               <th scope="col" class="num">7d</th>
               <th scope="col" class="num">No token for</th>
+              <th scope="col" class="num">Launch odds</th>
+              <th scope="col" class="num">Expected value</th>
               <th scope="col" class="num">Implied value</th>
             </tr>
           </thead>
@@ -79,6 +87,65 @@
     </div>
 
     <article class="detail" id="detail" hidden></article>
+  </section>
+
+  <section id="view-new" aria-label="New arrivals" hidden>
+    <p class="section-lede">Protocols that just appeared on the radar — listed in the last 60 days,
+    pre-token, and on the board. These are the freshest launch candidates: the newest names a
+    farmer should look at first, before the crowd finds them. The odds fall the longer a
+    protocol goes with no token, so a new arrival with strong odds is the interesting case.</p>
+    <div class="panel">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col" class="num">Board #</th>
+              <th scope="col">Protocol</th>
+              <th scope="col">Category</th>
+              <th scope="col" class="num">TVL</th>
+              <th scope="col" class="num">Listed</th>
+              <th scope="col" class="num">Launch odds</th>
+              <th scope="col" class="num">Expected value</th>
+              <th scope="col" class="num">Implied value</th>
+            </tr>
+          </thead>
+          <tbody id="new-body"></tbody>
+        </table>
+      </div>
+      <p class="panel-note" id="new-note"></p>
+    </div>
+  </section>
+
+  <section id="view-compare" aria-label="Compare two protocols" hidden>
+    <p class="section-lede">Pick any two protocols on the board and put them side by side — value,
+    odds, size, age, growth, farm cost and break-even. The verdict names which one the model
+    rates higher and why, so the choice is a comparison, not a hunch.</p>
+    <form class="controls" id="compare-controls">
+      <label class="field">First protocol
+        <select id="compare-a"></select>
+      </label>
+      <label class="field">Second protocol
+        <select id="compare-b"></select>
+      </label>
+      <button class="button" type="button" id="compare-swap">Swap</button>
+      <p class="count" id="compare-verdict" role="status"></p>
+    </form>
+    <div class="panel">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Measure</th>
+              <th scope="col" id="compare-head-a">First</th>
+              <th scope="col" id="compare-head-b">Second</th>
+              <th scope="col">Better</th>
+            </tr>
+          </thead>
+          <tbody id="compare-body"></tbody>
+        </table>
+      </div>
+      <p class="panel-note" id="compare-note"></p>
+    </div>
   </section>
 
   <section id="view-live" aria-label="Already trading" hidden>
@@ -154,6 +221,22 @@
         <div id="fit-table"></div>
         <h3 style="margin-top:24px">Out-of-sample validation</h3>
         <div id="validation-table"></div>
+        <h3 style="margin-top:24px">Launch odds — the chance each one launches at all</h3>
+        <div id="odds-table"></div>
+        <p>The odds are a logistic fit of “has a token” on the snapshot’s own peers — the
+        protocols that could launch, token or not — with log(TVL), log(chains) and category.
+        Age is not a fitted term: the share of peers with a token rises with age only because
+        older protocols have had more time to launch, and a pre-token protocol’s chance of
+        launching in the future falls the longer it goes without one. So the odds halve for
+        every 730 days a protocol goes with no token, by a stated rule, not by a fitted
+        coefficient that would point the wrong way.</p>
+        <h3 style="margin-top:24px">Every value term, held-out tested</h3>
+        <div id="term-table"></div>
+        <p>Each term group is refit without it on the holdout train and scored on the holdout
+        test, against the full model’s error on the same test. A term is kept unless dropping
+        it improves the holdout error by more than 2 points — the burden is on the data to show
+        the term hurts, so noise alone never drops one. The board only ever uses the terms that
+        earned their place.</p>
         <ul class="model-points">
           <li><b>TVL is the size of the business</b> a token would capitalise. The multiple is
           fitted, not assumed: the 128 protocols that record both a TVL and a market cap are the

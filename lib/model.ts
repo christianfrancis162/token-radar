@@ -224,6 +224,10 @@ export interface RadarRow {
   momentum: number;
   watchlist: boolean;
   farm_economics: FarmEconomics;
+  /** The fitted chance this protocol launches a token, 0..1, from the peers' own record. */
+  launch_odds: number;
+  /** The implied value weighted by the launch odds: what a launch is worth on expectation. */
+  expected_value_usd: number;
 }
 
 /** A protocol whose token already trades: the board shows the market's own value, never a model. */
@@ -245,6 +249,53 @@ export interface CoverageEntry {
   tvl_usd: number;
   status: 'ranked' | 'has-token' | 'excluded';
   reason: string;
+}
+
+/** The launch-odds model: a logistic fit of "has a token" on the snapshot's own peers. */
+export interface OddsModel {
+  version: string;
+  /** Protocols the odds were fitted on: the rankable-type peers, token or not. */
+  peers: number;
+  /** Of them, the ones that already have a token. */
+  positives: number;
+  /** Intercept of the logistic fit, on standardised features. */
+  intercept: number;
+  /** One coefficient per standardised continuous feature: log(TVL), log(chains). */
+  continuous_coefs: number[];
+  /** One coefficient per big-category dummy, in BIG_CATEGORIES order. */
+  category_effects: number[];
+  /** The means the continuous features were standardised with, in the same order. */
+  feature_means: number[];
+  /** The standard deviations the continuous features were standardised with. */
+  feature_stds: number[];
+  /** The age decay's half-life, in days: the odds halve for every this many days with no token. */
+  age_half_life_days: number;
+}
+
+/** One value-term group's held-out test: kept only when removing it clearly hurts. */
+export interface TermTest {
+  /** The term group: 'category', 'chains' or 'age'. */
+  term: string;
+  /** The full model's holdout median error, in per cent. */
+  full_median_ape_pct: number;
+  /** The holdout median error with this term group removed, in per cent. */
+  drop_median_ape_pct: number;
+  /** Whether the term survived: kept unless dropping it improves the error by >2 points. */
+  kept: boolean;
+}
+
+/** One newly-listed protocol: on the board, pre-token, listed in the last 30 days. */
+export interface NewArrival {
+  rank: number;
+  slug: string;
+  name: string;
+  category: string | null;
+  chains: string[];
+  tvl_usd: number;
+  age_days: number | null;
+  implied_value_usd: number;
+  launch_odds: number;
+  expected_value_usd: number;
 }
 
 /** The board's headline numbers, for the KPI strip. */
@@ -276,6 +327,12 @@ export interface RadarData {
   rows: RadarRow[];
   live: LiveRow[];
   coverage: CoverageEntry[];
+  /** The launch-odds model, fitted on the snapshot's own peers. */
+  odds: OddsModel;
+  /** The held-out test of each value-term group. */
+  term_tests: TermTest[];
+  /** The protocols listed in the last 30 days, pre-token and on the board. */
+  new_arrivals: NewArrival[];
 }
 
 /** Why the snapshot is not one this model can score. */
@@ -338,11 +395,28 @@ export function comparables(snapshot: Snapshot): SnapshotProtocol[] {
 
 /** One comparable's design row: intercept, six category dummies, log chains, log1p age. */
 function designRow(p: SnapshotProtocol, asOf: string): number[] {
+  return designRowFor(p, asOf, EMPTY_DISABLED);
+}
+
+/** The term groups a design row can drop, for the held-out term test. */
+export type TermGroup = 'category' | 'chains' | 'age';
+
+/** An empty disabled set, shared so no caller allocates one by accident. */
+const EMPTY_DISABLED: ReadonlySet<TermGroup> = new Set();
+
+/**
+ * One comparable's design row with term groups switched off: a disabled group's columns are
+ * left out entirely (not zeroed — a zero column would make the fit singular), so the fit
+ * re-estimates the rest without it. The intercept is never disabled.
+ */
+function designRowFor(p: SnapshotProtocol, asOf: string, disabled: ReadonlySet<TermGroup>): number[] {
   const age = ageDays(asOf, p.listed_at);
   const x: number[] = [1];
-  for (const c of BIG_CATEGORIES) x.push(p.category === c ? 1 : 0);
-  x.push(Math.log(Math.max(1, p.chains.length)));
-  x.push(Math.log1p(age ?? MODEL.unknown_age_days));
+  if (!disabled.has('category')) {
+    for (const c of BIG_CATEGORIES) x.push(p.category === c ? 1 : 0);
+  }
+  if (!disabled.has('chains')) x.push(Math.log(Math.max(1, p.chains.length)));
+  if (!disabled.has('age')) x.push(Math.log1p(age ?? MODEL.unknown_age_days));
   return x;
 }
 
@@ -362,16 +436,16 @@ function median(sorted: number[]): number {
 }
 
 /**
- * Fit the value model on the snapshot's comparables. The fitted log multiple is the OLS fit of
- * log(mcap/TVL) on the category dummies, log chains and log1p age; the growth slope is fitted
- * separately, with the same features plus growth, as a diagnostic the model reports but does
- * not rank on. Returns the coefficients, the fit's R-squared and the comparables' own median
- * ratio and median growth, so the dashboard can state the fit honestly.
+ * Fit the value model on one set of comparables, with term groups switched off. The fitted
+ * log multiple is the OLS fit of log(mcap/TVL) on the category dummies, log chains and log1p
+ * age; the growth slope is fitted separately, with the same features plus growth, as a
+ * diagnostic the model reports but does not rank on. Returns the coefficients, the fit's
+ * R-squared and the comparables' own median ratio and median growth, so the dashboard can
+ * state the fit honestly. A disabled group's coefficient is 0, so it contributes nothing.
  */
-export function fitModel(snapshot: Snapshot): FittedModel {
-  const comps = comparables(snapshot);
+export function fitModelOn(comps: SnapshotProtocol[], asOf: string, disabled: ReadonlySet<TermGroup> = EMPTY_DISABLED): FittedModel {
   if (comps.length < 20) throw new SnapshotError(`only ${comps.length} comparables: the fitted model needs at least 20`);
-  const rows = comps.map((p) => ({ x: designRow(p, snapshot.as_of), y: Math.log(p.mcap_usd! / p.tvl_usd) }));
+  const rows = comps.map((p) => ({ x: designRowFor(p, asOf, disabled), y: Math.log(p.mcap_usd! / p.tvl_usd) }));
   const beta = solveLinear(rows);
   const ys = rows.map((r) => r.y);
   const mean = ys.reduce((a, b) => a + b, 0) / ys.length;
@@ -386,7 +460,7 @@ export function fitModel(snapshot: Snapshot): FittedModel {
   const ratios = comps.map((p) => p.mcap_usd! / p.tvl_usd).sort((a, b) => a - b);
   const growths = comps.map((p) => finite(p.change_7d, 0)).sort((a, b) => a - b);
   // The growth diagnostic: the same fit with growth appended, and its t-statistic.
-  const rowsG = comps.map((p) => ({ x: designRowWithGrowth(p, snapshot.as_of), y: Math.log(p.mcap_usd! / p.tvl_usd) }));
+  const rowsG = comps.map((p) => ({ x: designRowWithGrowthFor(p, asOf, disabled), y: Math.log(p.mcap_usd! / p.tvl_usd) }));
   const betaG = solveLinear(rowsG);
   const k = rowsG[0]!.x.length;
   const n = rowsG.length;
@@ -405,14 +479,23 @@ export function fitModel(snapshot: Snapshot): FittedModel {
   const seGrowth = Math.sqrt(Math.max(0, s2 * invDiag[k - 1]!));
   const growthSlope = betaG[k - 1]!;
   const growthT = seGrowth === 0 ? 0 : growthSlope / seGrowth;
-  const baseline = beta[0]! + beta[beta.length - 1]! * Math.log1p(MODEL.unknown_age_days);
+  // Map the fitted coefficients back onto the named terms, in design-row order.
+  let idx = 0;
+  const intercept = beta[idx++]!;
+  const category_effects = disabled.has('category')
+    ? BIG_CATEGORIES.map(() => 0)
+    : BIG_CATEGORIES.map((_, i) => beta[idx + i]!);
+  if (!disabled.has('category')) idx += BIG_CATEGORIES.length;
+  const chains_coef = disabled.has('chains') ? 0 : beta[idx++]!;
+  const age_coef = disabled.has('age') ? 0 : beta[idx]!;
+  const baseline = intercept + age_coef * Math.log1p(MODEL.unknown_age_days);
   return {
     version: MODEL_VERSION,
     comparables: comps.length,
-    intercept: beta[0]!,
-    category_effects: BIG_CATEGORIES.map((_, i) => beta[1 + i]!),
-    chains_coef: beta[beta.length - 2]!,
-    age_coef: beta[beta.length - 1]!,
+    intercept,
+    category_effects,
+    chains_coef,
+    age_coef,
     baseline_multiple: Math.exp(baseline),
     r_squared: r2,
     comparables_median_ratio: median(ratios),
@@ -420,6 +503,25 @@ export function fitModel(snapshot: Snapshot): FittedModel {
     growth_t: growthT,
     comparables_median_growth_pct: median(growths),
   };
+}
+
+/** The same design row with the growth feature appended, honouring the disabled groups. */
+function designRowWithGrowthFor(p: SnapshotProtocol, asOf: string, disabled: ReadonlySet<TermGroup>): number[] {
+  const x = designRowFor(p, asOf, disabled);
+  const g = Math.min(MODEL.growth_cap, Math.max(MODEL.growth_floor, finite(p.change_7d, 0))) / 100;
+  x.push(g);
+  return x;
+}
+
+/**
+ * Fit the value model on the snapshot's comparables. The fitted log multiple is the OLS fit of
+ * log(mcap/TVL) on the category dummies, log chains and log1p age; the growth slope is fitted
+ * separately, with the same features plus growth, as a diagnostic the model reports but does
+ * not rank on. Returns the coefficients, the fit's R-squared and the comparables' own median
+ * ratio and median growth, so the dashboard can state the fit honestly.
+ */
+export function fitModel(snapshot: Snapshot): FittedModel {
+  return fitModelOn(comparables(snapshot), snapshot.as_of);
 }
 
 /** The diagonal of a symmetric matrix's inverse, by Gauss-Jordan on the augmented matrix. */
@@ -492,24 +594,8 @@ function predictMcap(protocol: SnapshotProtocol, asOf: string, fit: FittedModel)
 }
 
 /** Fit the structural model on one set of comparables (the same design as fitModel). */
-function fitOn(comps: SnapshotProtocol[], asOf: string): FittedModel {
-  const rows = comps.map((p) => ({ x: designRow(p, asOf), y: Math.log(p.mcap_usd! / p.tvl_usd) }));
-  const beta = solveLinear(rows);
-  const baseline = beta[0]! + beta[beta.length - 1]! * Math.log1p(MODEL.unknown_age_days);
-  return {
-    version: MODEL_VERSION,
-    comparables: comps.length,
-    intercept: beta[0]!,
-    category_effects: BIG_CATEGORIES.map((_, i) => beta[1 + i]!),
-    chains_coef: beta[beta.length - 2]!,
-    age_coef: beta[beta.length - 1]!,
-    baseline_multiple: Math.exp(baseline),
-    r_squared: 0,
-    comparables_median_ratio: 0,
-    growth_slope: 0,
-    growth_t: 0,
-    comparables_median_growth_pct: 0,
-  };
+function fitOn(comps: SnapshotProtocol[], asOf: string, disabled: ReadonlySet<TermGroup> = EMPTY_DISABLED): FittedModel {
+  return fitModelOn(comps, asOf, disabled);
 }
 
 /** One validation split's error, from a fitted model and its test set. */
@@ -535,11 +621,11 @@ function splitError(fit: FittedModel, test: SnapshotProtocol[], asOf: string): V
  * fits, the newer half is predicted, as if the model had been built when only the older
  * protocols existed.
  */
-export function validateModel(snapshot: Snapshot): ModelValidation {
+export function validateModel(snapshot: Snapshot, disabled: ReadonlySet<TermGroup> = EMPTY_DISABLED): ModelValidation {
   const comps = comparables(snapshot);
   const holdoutTest = comps.filter((_, i) => i % 5 === 4);
   const holdoutTrain = comps.filter((_, i) => i % 5 !== 4);
-  const fitH = fitOn(holdoutTrain, snapshot.as_of);
+  const fitH = fitOn(holdoutTrain, snapshot.as_of, disabled);
   const holdout = splitError(fitH, holdoutTest, snapshot.as_of);
   holdout.name = 'Random 80/20 holdout';
   holdout.train_n = holdoutTrain.length;
@@ -549,11 +635,40 @@ export function validateModel(snapshot: Snapshot): ModelValidation {
   const cut = dated[Math.floor(dated.length / 2)]!.listed_at!;
   const wfTrain = dated.filter((p) => p.listed_at! < cut);
   const wfTest = dated.filter((p) => p.listed_at! >= cut);
-  const fitW = fitOn(wfTrain, snapshot.as_of);
+  const fitW = fitOn(wfTrain, snapshot.as_of, disabled);
   const walkForward = splitError(fitW, wfTest, snapshot.as_of);
   walkForward.name = 'Walk-forward by listing date';
   walkForward.train_n = wfTrain.length;
   return { holdout, walk_forward: walkForward, walk_forward_cut: cut };
+}
+
+/** The margin, in holdout error points, a term must lose by to be dropped. */
+const GATE_MARGIN_PTS = 2;
+
+/**
+ * The held-out test of every value-term group: each group is refit without it on the holdout
+ * train and scored on the holdout test, against the full model's error on the same test. A
+ * term is kept unless dropping it improves the holdout error by more than GATE_MARGIN_PTS —
+ * the burden is on the data to show the term hurts, so noise alone never drops one. Returns
+ * the per-term verdicts and the set of groups the final fit must switch off.
+ */
+export function gateTerms(snapshot: Snapshot): { tests: TermTest[]; disabled: Set<TermGroup> } {
+  const comps = comparables(snapshot);
+  const holdoutTest = comps.filter((_, i) => i % 5 === 4);
+  const holdoutTrain = comps.filter((_, i) => i % 5 !== 4);
+  const full = fitOn(holdoutTrain, snapshot.as_of);
+  const fullApe = splitError(full, holdoutTest, snapshot.as_of).median_ape_pct;
+  const groups: TermGroup[] = ['category', 'chains', 'age'];
+  const tests: TermTest[] = [];
+  const disabled = new Set<TermGroup>();
+  for (const g of groups) {
+    const dropFit = fitOn(holdoutTrain, snapshot.as_of, new Set<TermGroup>([g]));
+    const dropApe = splitError(dropFit, holdoutTest, snapshot.as_of).median_ape_pct;
+    const kept = !(dropApe < fullApe - GATE_MARGIN_PTS);
+    if (!kept) disabled.add(g);
+    tests.push({ term: g, full_median_ape_pct: fullApe, drop_median_ape_pct: dropApe, kept });
+  }
+  return { tests, disabled };
 }
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -573,6 +688,15 @@ export function isPreToken(p: SnapshotProtocol): boolean {
   return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
 }
 
+/** The structural reason a protocol can never launch a token of its own, token or not. */
+export function structuralReason(p: SnapshotProtocol): string | null {
+  if (p.category !== null && WRAPPED_CATEGORIES.has(p.category)) return `Category ${p.category} — a wrapped, staked or bridged product`;
+  if (VERSIONED.test(p.name)) return 'Versioned name — a pool of another protocol';
+  if (WRAPPED_WORD.test(p.name)) return 'Name carries wrapped, staked or staking';
+  if (EXCHANGE_PREFIX.test(p.name)) return 'An exchange product';
+  return null;
+}
+
 /**
  * Why a protocol is not ranked, or null when it may be ranked: it records no token, and it is
  * not a wrapped, staked or bridged product, an exchange, or a versioned pool. This is the
@@ -581,11 +705,7 @@ export function isPreToken(p: SnapshotProtocol): boolean {
  */
 export function exclusionReason(p: SnapshotProtocol): string | null {
   if (!isPreToken(p)) return 'Token already trades';
-  if (p.category !== null && WRAPPED_CATEGORIES.has(p.category)) return `Category ${p.category} — a wrapped, staked or bridged product`;
-  if (VERSIONED.test(p.name)) return 'Versioned name — a pool of another protocol';
-  if (WRAPPED_WORD.test(p.name)) return 'Name carries wrapped, staked or staking';
-  if (EXCHANGE_PREFIX.test(p.name)) return 'An exchange product';
-  return null;
+  return structuralReason(p);
 }
 
 /** Whether a protocol may be ranked: it records no token and no exclusion reason applies. */
@@ -822,7 +942,151 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, economics: Fa
   ];
 }
 
-/** The live-token protocols, by market cap, for the dashboard's Already trading view. */
+/**
+ * The launch-odds model's training set: the protocols that could launch a token, with a
+ * clear outcome. A protocol is a peer when nothing structural rules it out AND its token
+ * status is unambiguous: a recorded market cap above zero (it launched — a positive) or no
+ * market cap, CoinGecko id or symbol at all (pre-token — a negative). Protocols that record
+ * a symbol or a CoinGecko id but no market cap are left out: they are products of a token
+ * that trades, not launches of their own, and counting them as positives would inflate the
+ * odds. Wrapped, staked, bridged, exchange and versioned products are not peers, token or
+ * not: they could never launch a token of their own.
+ */
+export function oddsPeers(snapshot: Snapshot): SnapshotProtocol[] {
+  return snapshot.protocols
+    .filter((p) => structuralReason(p) === null && ((p.mcap_usd !== null && p.mcap_usd > 0) || isPreToken(p)))
+    .sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+}
+
+/** One protocol's continuous odds features, in the order the odds model standardises them. */
+function oddsFeatures(p: SnapshotProtocol): number[] {
+  return [Math.log(Math.max(1, p.tvl_usd)), Math.log(Math.max(1, p.chains.length))];
+}
+
+/** The odds model's version label: the dashboard names it. */
+export const ODDS_VERSION = 'odds-1';
+
+/** The age decay's half-life, in days: the odds halve for every two years with no token. */
+export const ODDS_AGE_HALF_LIFE_DAYS = 730;
+
+/**
+ * Fit the launch-odds model: a logistic regression of "has a token" on the snapshot's own
+ * peers, with log(TVL) and log(chains) standardised and six category dummies. Age is NOT a
+ * fitted feature: the share of peers with a token rises with age only because older protocols
+ * have had more time to launch, and a pre-token protocol's chance of launching in the future
+ * falls the longer it goes without one — so age enters as a stated decay (below), not as a
+ * fitted term that would point the wrong way. The fit is plain gradient descent — 500 steps,
+ * a fixed rate, zero start — so it is deterministic: the same snapshot always gives the
+ * same odds.
+ */
+export function fitOddsModel(snapshot: Snapshot): OddsModel {
+  const peers = oddsPeers(snapshot);
+  const positives = peers.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0).length;
+  if (peers.length < 40 || positives === 0 || positives === peers.length) {
+    throw new SnapshotError(`only ${peers.length} odds peers (${positives} with a token): the odds model needs a mix`);
+  }
+  const raw = peers.map((p) => oddsFeatures(p));
+  const means = [0, 1].map((j) => raw.reduce((a, r) => a + r[j]!, 0) / raw.length);
+  const stds = [0, 1].map((j) => {
+    const m = means[j]!;
+    const v = raw.reduce((a, r) => a + (r[j]! - m) ** 2, 0) / raw.length;
+    return Math.sqrt(v) || 1;
+  });
+  // Design: intercept, two standardised continuous features, six category dummies.
+  const design = peers.map((p) => {
+    const f = oddsFeatures(p);
+    const x: number[] = [1];
+    for (let j = 0; j < 2; j++) x.push((f[j]! - means[j]!) / stds[j]!);
+    for (const c of BIG_CATEGORIES) x.push(p.category === c ? 1 : 0);
+    return x;
+  });
+  const y = peers.map((p) => (p.mcap_usd !== null && p.mcap_usd > 0 ? 1 : 0));
+  const k = design[0]!.length;
+  const beta = new Array<number>(k).fill(0);
+  const rate = 0.1;
+  const steps = 500;
+  for (let s = 0; s < steps; s++) {
+    const grad = new Array<number>(k).fill(0);
+    for (let i = 0; i < peers.length; i++) {
+      const x = design[i]!;
+      let z = 0;
+      for (let j = 0; j < k; j++) z += beta[j]! * x[j]!;
+      const pr = 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
+      const err = pr - y[i]!;
+      for (let j = 0; j < k; j++) grad[j]! += err * x[j]!;
+    }
+    for (let j = 0; j < k; j++) beta[j]! -= (rate * grad[j]!) / peers.length;
+  }
+  return {
+    version: ODDS_VERSION,
+    peers: peers.length,
+    positives,
+    intercept: beta[0]!,
+    continuous_coefs: [beta[1]!, beta[2]!],
+    category_effects: BIG_CATEGORIES.map((_, i) => beta[3 + i]!),
+    feature_means: means,
+    feature_stds: stds,
+    age_half_life_days: ODDS_AGE_HALF_LIFE_DAYS,
+  };
+}
+
+/**
+ * One pre-token protocol's fitted chance of launching a token, 0..1. The logistic fit reads
+ * the protocol's size, chain count and category against the peers; then an age decay halves
+ * the odds for every ODDS_AGE_HALF_LIFE_DAYS the protocol has gone with no token, because a
+ * protocol that has had years to launch and has not is less likely to than a young one with
+ * the same profile. A protocol with no listing date is read at the model's unknown age.
+ */
+export function launchOdds(p: SnapshotProtocol, asOf: string, odds: OddsModel): number {
+  const f = oddsFeatures(p);
+  let z = odds.intercept;
+  for (let j = 0; j < 2; j++) z += odds.continuous_coefs[j]! * ((f[j]! - odds.feature_means[j]!) / odds.feature_stds[j]!);
+  for (let i = 0; i < BIG_CATEGORIES.length; i++) {
+    if (p.category === BIG_CATEGORIES[i]) z += odds.category_effects[i]!;
+  }
+  const zc = Math.max(-30, Math.min(30, z));
+  const base = 1 / (1 + Math.exp(-zc));
+  const age = ageDays(asOf, p.listed_at) ?? MODEL.unknown_age_days;
+  const decay = 1 / (1 + age / odds.age_half_life_days);
+  return base * decay;
+}
+
+/** How recently listed a protocol must be to count as a new arrival, in days. */
+export const NEW_ARRIVAL_DAYS = 60;
+
+/**
+ * The new arrivals: board rows listed in the last NEW_ARRIVAL_DAYS days, pre-token by
+ * construction (the board only ranks pre-token protocols), largest TVL first. These are the
+ * protocols that just appeared on the radar — the freshest launch candidates, not a
+ * re-ranking of the whole board.
+ */
+export function newArrivals(snapshot: Snapshot, board: BoardRow[], odds: OddsModel): NewArrival[] {
+  const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  return board
+    .filter((r) => {
+      const p = index.get(r.slug);
+      if (!p) return false;
+      const age = ageDays(snapshot.as_of, p.listed_at);
+      return age !== null && age <= NEW_ARRIVAL_DAYS;
+    })
+    .sort((a, b) => b.tvl_usd - a.tvl_usd)
+    .map((r) => {
+      const p = index.get(r.slug)!;
+      const o = launchOdds(p, snapshot.as_of, odds);
+      return {
+        rank: r.rank,
+        slug: r.slug,
+        name: r.name,
+        category: r.category,
+        chains: r.chains,
+        tvl_usd: r.tvl_usd,
+        age_days: r.age_days,
+        implied_value_usd: r.implied_value_usd,
+        launch_odds: Math.round(o * 1000) / 1000,
+        expected_value_usd: Math.max(1, Math.round(r.implied_value_usd * o)),
+      };
+    });
+}
 export function liveRows(snapshot: Snapshot): LiveRow[] {
   return snapshot.protocols
     .filter((p) => !isPreToken(p) && p.category !== 'CEX')
@@ -886,7 +1150,9 @@ export function boardKpis(board: BoardRow[], validation: ModelValidation): Board
 }
 
 /** A board row's compact form for data.js. */
-export function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
+export function radarRow(row: BoardRow, watchlist: Set<string>, asOf: string, odds: OddsModel, snapshot: Snapshot): RadarRow {
+  const p = snapshot.protocols.find((v) => v.slug === row.slug);
+  const o = p ? launchOdds(p, asOf, odds) : 0;
   return {
     rank: row.rank,
     slug: row.slug,
@@ -903,19 +1169,26 @@ export function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
     momentum: row.model.momentum,
     watchlist: watchlist.has(row.slug),
     farm_economics: row.farm_economics,
+    launch_odds: Math.round(o * 1000) / 1000,
+    expected_value_usd: Math.max(1, Math.round(row.implied_value_usd * o)),
   };
 }
 
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
-  const fit = fitModel(snapshot);
-  const validation = validateModel(snapshot);
+  // Every value term is held-out tested first; a term the data does not support is switched
+  // off before the final fit, so the board only ever uses terms that earned their place.
+  const gating = gateTerms(snapshot);
+  const fit = fitModelOn(comparables(snapshot), snapshot.as_of, gating.disabled);
+  const validation = validateModel(snapshot, gating.disabled);
   const board = buildBoard(snapshot, fit, model);
+  const odds = fitOddsModel(snapshot);
   const live = liveRows(snapshot);
   const watchlist = new Set(snapshot.watchlist);
   const early = board.filter((r) => !watchlist.has(r.slug)).length;
   const coverage = buildCoverage(snapshot, new Set(board.map((r) => r.slug)));
   const kpis = boardKpis(board, validation);
+  const arrivals = newArrivals(snapshot, board, odds);
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -930,9 +1203,12 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     fitted: fit,
     validation,
     kpis,
-    rows: board.map((r) => radarRow(r, watchlist)),
+    rows: board.map((r) => radarRow(r, watchlist, snapshot.as_of, odds, snapshot)),
     live,
     coverage,
+    odds,
+    term_tests: gating.tests,
+    new_arrivals: arrivals,
   };
   return { board, radar };
 }
